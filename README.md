@@ -29,9 +29,27 @@ Automatically detects UART pinout (G1/G2), baud rate, and data — designed for 
 - **Multiple clients** — up to 8 simultaneous TCP connections
 - **Bottom info bar** — shows mode (AP/STA), SSID, IP address, port, client count
 
+### MQTT Uploading (AIS data logging)
+- **UART → MQTT** (mode 5) — streams live UART NMEA to an MQTT broker
+- **File → MQTT** (mode 6) — sends a log file (`/uarterm/001_mode3.log`) line by line (~100 ms/line)
+- **AIVDO filter** — `A` toggles: only `AIVDO` lines are displayed / published / sent
+- **Offline tolerance** — 8 KB circular buffer holds UART data while MQTT is down and auto-flushes on reconnect; file sending pauses at a line boundary and resumes from the same line
+- **Plain TCP MQTT 3.1.1** (port 1883), credentials in private `MQTTSecrets.h` (template: `MQTTSecrets.h.example`)
+- Publishes to `aisdatalog/raw/<source_id>` — source ID stored in settings (default `m5-001`)
+
+### GPS Server Mode
+- **Mode 7** — dedicated GPS/NMEA server: UART2 (RX = G15, TX = G13) at 115200 baud
+- **TinyGPSPlus** parsing + raw NMEA scrolling terminal
+- **Broadcast** — raw NMEA lines streamed to TCP clients on port **10111**
+- STA WiFi connection with the same scan flow as other network modes
+
+### WiFi Fault Tolerance
+- All network modes (STA, UART→MQTT, File→MQTT, GPS) auto-reconnect every 10 s
+- Full disconnect/reinit sequence on failure (WiFi off → STA → begin), no manual restart needed
+
 ### Display & UI
 - **240×135 TFT** with scrolling terminal view, top status bar, bottom info bar
-- **Boot menu** — select mode, configure settings, WiFi scan, help
+- **Boot menu** — select mode (8 items: scanner, AP, STA, settings, UART→MQTT, File→MQTT, GPS server, help), configure settings, WiFi scan
 - **Top bar** — shows TX/RX pins, baud rate, LOG indicator (blinking orange dot when SD logging active), activity LED
 - **Bottom bar** — network info (mode + SSID + IP:port + clients) only in network modes, auto-cleared in scanner mode
 - **On-screen keyboard** — all controls via built-in QWERTY keyboard
@@ -69,6 +87,7 @@ Automatically detects UART pinout (G1/G2), baud rate, and data — designed for 
 | `/` | Swap RX/TX pins |
 | `R` | Rescan / restore auto baud |
 | `H` | Toggle HEX dump mode |
+| `A` | Toggle AIVDO filter (MQTT modes 5/6) |
 | `C` | Clear terminal screen |
 | `S` | Toggle SD card logging |
 | `Del` | Exit to boot menu |
@@ -119,10 +138,10 @@ arduino-cli upload --fqbn esp32:esp32:m5stack_cardputer:FlashSize=8M,PartitionSc
 
 ### Method 3: LAUNCHER (SD card OTA)
 
-Copy `UARTerm_v1.0_8MB_app.bin` to your SD card and flash via M5Cardputer LAUNCHER:
+Copy `UARTerm_v1.1_8MB_app.bin` to your SD card and flash via M5Cardputer LAUNCHER:
 
 ```
-SD:/UARTerm_v1.0_8MB_app.bin
+SD:/UARTerm_v1.1_8MB_app.bin
 ```
 
 The app-only binary writes to the OTA partition — no bootloader/partition table overwritten.
@@ -133,8 +152,10 @@ Pre-built binaries for each release:
 
 | File | Size | Description |
 |------|------|-------------|
-| `UARTerm_v1.0_8MB_app.bin` | ~1.2 MB | **App-only** — for LAUNCHER OTA or flashing at 0x10000 |
-| `UARTerm_v1.0_8MB_merged.bin` | 8 MB | **Full flash** — bootloader + partitions + app, for USB flashing at 0x0 |
+| `UARTerm_v1.1_8MB_app.bin` | ~1.2 MB | **App-only** — for LAUNCHER OTA or flashing at 0x10000 |
+| `UARTerm_v1.1_8MB_merged.bin` | 8 MB | **Full flash** — bootloader + partitions + app, for USB flashing at 0x0 |
+
+Release binaries are attached to the corresponding GitHub release (tag `v1.1`).
 
 Build configuration: `FlashSize=8M,PartitionScheme=default_8MB,PSRAM=opi`
 
@@ -142,7 +163,7 @@ Build configuration: `FlashSize=8M,PartitionScheme=default_8MB,PSRAM=opi`
 
 ```
 uarterm/
-  uarterm.ino            — Main entry, splash, mode switching, screenshot
+  uarterm.ino            — Main entry, splash, mode switching, MQTT/GPS modes, screenshot
   BootMenu.h/.cpp         — Boot menu, settings editor, WiFi scan, known networks
   DisplayManager.h/.cpp   — 240×135 TFT rendering, top/bottom bars, sprite capture
   NetManager.h/.cpp       — WiFi AP/STA, TCP server, broadcast, client management
@@ -150,7 +171,12 @@ uarterm/
   SDLogger.h/.cpp         — Buffered SD card file logging
   SettingsManager.h/.cpp  — Settings read/write from SD (/uarterm/settings.cfg)
   KnownNetworks.h/.cpp    — Known WiFi networks (/uarterm/known.cfg)
-  AppConfig.h             — AppSettings struct
+  SimpleMqttClient.h/.cpp — Minimal MQTT 3.1.1 publish-only client over plain TCP
+  GPSModule.h/.cpp        — GPS UART reader, TinyGPSPlus parser, raw NMEA ring buffer
+  MQTTSecrets.h           — Private MQTT credentials (gitignored; see .example)
+  AppConfig.h             — AppSettings struct (incl. source ID)
+  DOCS.md                 — Server-side AIS architecture specification
+  DEVICE_GUIDE.md         — Developer guide for M5Cardputer ADV firmware
 ```
 
 ## SD Card Layout

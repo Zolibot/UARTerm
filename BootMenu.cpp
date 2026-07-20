@@ -18,6 +18,7 @@ void BootMenu::begin(AppSettings& settings) {
     _sfScroll = 0;
     _editing = false;
     _settingsDirty = false;
+    _pendingMode = MODE_STA_SERVER;
     _scanDone = false;
     _wifiCount = 0;
     _wifiSel = 0;
@@ -43,6 +44,7 @@ void BootMenu::reset() {
     _sfIdx = 0;
     _sfScroll = 0;
     _editing = false;
+    _pendingMode = MODE_STA_SERVER;
     _scanDone = false;
     _wifiCount = 0;
     _wifiSel = 0;
@@ -138,8 +140,9 @@ void BootMenu::handleEnter() {
                 _sfIdx = 0;
                 _sfScroll = 0;
                 _state = SETTINGS;
-            } else if (mode == MODE_STA_SERVER) {
+            } else if (mode == MODE_STA_SERVER || mode == MODE_UART_MQTT || mode == MODE_FILE_MQTT || mode == MODE_GPS) {
                 _editSettings = *_settings;
+                _pendingMode = mode;
                 startWifiScan();
             } else if (mode == MODE_HELP) {
                 _state = HELP_SCREEN;
@@ -190,7 +193,7 @@ void BootMenu::handleEnter() {
                             sizeof(_editSettings.staPassword) - 1);
                     if (_settings) *_settings = _editSettings;
                     _settingsDirty = true;
-                    _selectedMode = MODE_STA_SERVER;
+                    _selectedMode = _pendingMode;
                     _confirmed = true;
                     _state = CONFIRMED;
                 } else {
@@ -203,7 +206,7 @@ void BootMenu::handleEnter() {
         case WIFI_PASSWORD: {
             strncpy(_editSettings.staPassword, _editBuffer.c_str(),
                     sizeof(_editSettings.staPassword) - 1);
-            _selectedMode = MODE_STA_SERVER;
+            _selectedMode = _pendingMode;
             if (_settings) *_settings = _editSettings;
             _settingsDirty = true;
             _confirmed = true;
@@ -234,7 +237,7 @@ void BootMenu::handleChar(char c) {
     switch (_state) {
         case MAIN_MENU: {
             if (c == ';' && _menuIdx > 0) _menuIdx--;
-            if (c == '.' && _menuIdx < 4) _menuIdx++;
+            if (c == '.' && _menuIdx < 7) _menuIdx++;
             break;
         }
         case SETTINGS: {
@@ -398,17 +401,36 @@ void BootMenu::renderMainMenu() {
         "2. AP + TCP Server",
         "3. STA + TCP Server",
         "4. Manual Settings",
-        "5. Help / About"
+        "5. UART -> MQTT",
+        "6. File -> MQTT",
+        "7. GPS Server",
+        "8. Help / About"
     };
 
-    for (int i = 0; i < 5; i++) {
-        int y = ROW + i * ROW;
+    static constexpr int ITEM_COUNT = 8;
+    static constexpr int VISIBLE = 5;
+
+    int scroll = 0;
+    if (_menuIdx >= VISIBLE) scroll = _menuIdx - VISIBLE + 1;
+
+    if (scroll > 0) {
+        drawStr(gfx, SW - FW * 2, 0, "^", TFT_DARKGREY, TFT_BLACK);
+    }
+
+    int end = min(scroll + VISIBLE, ITEM_COUNT);
+    for (int vi = 0; vi < end - scroll; vi++) {
+        int i = vi + scroll;
+        int y = ROW + vi * ROW;
         if (i == _menuIdx) {
             gfx->fillRect(4, y, SW - 8, FH, TFT_BLUE);
             drawStr(gfx, 8, y, items[i], TFT_WHITE, TFT_BLUE);
         } else {
             drawStr(gfx, 8, y, items[i], TFT_LIGHTGRAY, TFT_BLACK);
         }
+    }
+
+    if (scroll + VISIBLE < ITEM_COUNT) {
+        drawStr(gfx, SW - FW * 2, SH - FH - ROW, "v", TFT_DARKGREY, TFT_BLACK);
     }
 
     drawStr(gfx, 0, SH - FH, " ;=UP  .=DOWN  Enter=OK", TFT_DARKGREY, TFT_BLACK);
@@ -637,7 +659,11 @@ void BootMenu::renderHelp() {
         " / - Swap pins",
         " R - Rescan   H - Hex",
         " C - Clear  Del - Menu",
-        " S - SD log  P - Screenshot"
+        " S - SD log  P - Screenshot",
+        "",
+        " MQTT modes:",
+        " STA + UART->MQTT",
+        " STA + File->MQTT"
     };
 
     int n = sizeof(lines) / sizeof(lines[0]);

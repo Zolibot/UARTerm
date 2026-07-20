@@ -2,3 +2,5 @@
 test_uart/
 .clinerules-*
 .obsidian/
+build/
+MQTTSecrets.h

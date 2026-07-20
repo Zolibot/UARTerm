@@ -12,7 +12,10 @@ public:
         MODE_AP_SERVER     = 2,
         MODE_STA_SERVER    = 3,
         MODE_SETTINGS      = 4,
-        MODE_HELP          = 5
+        MODE_UART_MQTT     = 5,
+        MODE_FILE_MQTT     = 6,
+        MODE_GPS           = 7,
+        MODE_HELP          = 8
     };
 
     void begin(AppSettings& settings);
@@ -80,6 +83,7 @@ private:
     String _editBuffer;
 
     // WiFi scan
+    int _pendingMode = MODE_STA_SERVER;
     bool _scanDone = false;
     int _wifiCount = 0;
     int _wifiSel = 0;

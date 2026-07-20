@@ -11,4 +11,5 @@ struct AppSettings {
     char staPassword[64] = "";
     uint16_t tcpPort = 8888;
     bool sdLogging = false;
+    char sourceId[16] = "m5-001";
 };

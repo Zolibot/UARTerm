@@ -50,6 +50,7 @@ bool SettingsManager::load(AppSettings& settings) {
         else if (key == "sta_password")   strncpy(settings.staPassword, val.c_str(), sizeof(settings.staPassword) - 1);
         else if (key == "tcp_port")       settings.tcpPort = val.toInt();
         else if (key == "sd_logging")     settings.sdLogging = (val == "true" || val == "1");
+        else if (key == "source_id")      strncpy(settings.sourceId, val.c_str(), sizeof(settings.sourceId) - 1);
     }
     f.close();
     return true;
@@ -70,6 +71,7 @@ bool SettingsManager::save(const AppSettings& settings) {
     f.println("sta_password=" + String(settings.staPassword));
     f.println("tcp_port=" + String(settings.tcpPort));
     f.println("sd_logging=" + String(settings.sdLogging ? "true" : "false"));
+    f.println("source_id=" + String(settings.sourceId));
 
     f.close();
     return true;
