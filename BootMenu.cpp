@@ -1,11 +1,6 @@
 #include "BootMenu.h"
 #include <M5Cardputer.h>
-
-const unsigned long BootMenu::BAUD_RATES[] = {
-    300, 1200, 2400, 4800, 9600, 19200, 38400, 57600,
-    115200, 230400, 460800, 921600
-};
-const int BootMenu::BAUD_COUNT = sizeof(BAUD_RATES) / sizeof(BAUD_RATES[0]);
+#include "Constants.h"
 
 void BootMenu::begin(AppSettings& settings) {
     _settings = &settings;
@@ -163,7 +158,7 @@ void BootMenu::handleEnter() {
             FieldType ft;
             switch (_sfIdx) {
                 case SF_BAUD: case SF_RX: case SF_TX: ft = FT_ENUM; break;
-                case SF_AP_SSID: case SF_STA_SSID: ft = FT_TEXT; break;
+                case SF_AP_SSID: case SF_STA_SSID: case SF_SOURCE_ID: ft = FT_TEXT; break;
                 case SF_AP_PWD: case SF_STA_PWD: ft = FT_PASSWORD; break;
                 case SF_PORT: ft = FT_NUM; break;
                 case SF_SD_LOG: ft = FT_BOOL; break;
@@ -172,10 +167,11 @@ void BootMenu::handleEnter() {
             if (ft == FT_TEXT || ft == FT_PASSWORD) {
                 _editing = true;
                 switch (_sfIdx) {
-                    case SF_AP_SSID:  _editBuffer = _editSettings.apSsid; break;
-                    case SF_AP_PWD:   _editBuffer = _editSettings.apPassword; break;
-                    case SF_STA_SSID: _editBuffer = _editSettings.staSsid; break;
-                    case SF_STA_PWD:  _editBuffer = _editSettings.staPassword; break;
+                    case SF_AP_SSID:   _editBuffer = _editSettings.apSsid; break;
+                    case SF_AP_PWD:    _editBuffer = _editSettings.apPassword; break;
+                    case SF_STA_SSID:  _editBuffer = _editSettings.staSsid; break;
+                    case SF_STA_PWD:   _editBuffer = _editSettings.staPassword; break;
+                    case SF_SOURCE_ID: _editBuffer = _editSettings.sourceId; break;
                     default: _editing = false; break;
                 }
             }
@@ -237,7 +233,7 @@ void BootMenu::handleChar(char c) {
     switch (_state) {
         case MAIN_MENU: {
             if (c == ';' && _menuIdx > 0) _menuIdx--;
-            if (c == '.' && _menuIdx < 7) _menuIdx++;
+            if (c == '.' && _menuIdx < MENU_ITEM_COUNT - 1) _menuIdx++;
             break;
         }
         case SETTINGS: {
@@ -252,16 +248,16 @@ void BootMenu::handleChar(char c) {
                 switch (_sfIdx) {
                     case SF_BAUD: {
                         unsigned long cur = _editSettings.baud;
-                        if (cur == 0) cur = BAUD_RATES[0];
-                        for (int i = 0; i < BAUD_COUNT; i++) {
-                            if (BAUD_RATES[i] == cur) {
-                                int ni = up ? (i + 1) % BAUD_COUNT
-                                            : (i - 1 + BAUD_COUNT) % BAUD_COUNT;
-                                _editSettings.baud = BAUD_RATES[ni];
+                        if (cur == 0) cur = Const::BAUD_RATES[0];
+                        for (int i = 0; i < Const::BAUD_COUNT; i++) {
+                            if (Const::BAUD_RATES[i] == cur) {
+                                int ni = up ? (i + 1) % Const::BAUD_COUNT
+                                            : (i - 1 + Const::BAUD_COUNT) % Const::BAUD_COUNT;
+                                _editSettings.baud = Const::BAUD_RATES[ni];
                                 return;
                             }
                         }
-                        _editSettings.baud = BAUD_RATES[0];
+                        _editSettings.baud = Const::BAUD_RATES[0];
                         break;
                     }
                     case SF_RX: {
@@ -337,6 +333,10 @@ void BootMenu::applyEdit() {
             strncpy(_editSettings.staPassword, _editBuffer.c_str(),
                     sizeof(_editSettings.staPassword) - 1);
             break;
+        case SF_SOURCE_ID:
+            strncpy(_editSettings.sourceId, _editBuffer.c_str(),
+                    sizeof(_editSettings.sourceId) - 1);
+            break;
         default: break;
     }
 }
@@ -371,6 +371,11 @@ void BootMenu::capture(uint16_t* buf) const {
 void BootMenu::render() {
     if (!_spriteReady || !_menuSprite) return;
 
+    // M10: never touch the sprite in CONFIRMED state — the app loop is
+    // about to switch to the selected mode; drawing here would flash
+    // a black frame on screen.
+    if (_state == CONFIRMED) return;
+
     unsigned long now = millis();
     if (!_dirty && now - _lastRender < RENDER_INTERVAL) return;
     _lastRender = now;
@@ -384,7 +389,6 @@ void BootMenu::render() {
         case WIFI_SCAN:      renderWifiScan();  break;
         case WIFI_PASSWORD:  renderWifiPassword(); break;
         case HELP_SCREEN:    renderHelp();      break;
-        case CONFIRMED:      break;
     }
 
     _menuSprite->pushSprite(0, 0);
@@ -407,7 +411,7 @@ void BootMenu::renderMainMenu() {
         "8. Help / About"
     };
 
-    static constexpr int ITEM_COUNT = 8;
+    static constexpr int ITEM_COUNT = MENU_ITEM_COUNT;
     static constexpr int VISIBLE = 5;
 
     int scroll = 0;
@@ -431,6 +435,11 @@ void BootMenu::renderMainMenu() {
 
     if (scroll + VISIBLE < ITEM_COUNT) {
         drawStr(gfx, SW - FW * 2, SH - FH - ROW, "v", TFT_DARKGREY, TFT_BLACK);
+    }
+
+    // L5: warn when the SD card is not available
+    if (!_sdReady) {
+        drawStr(gfx, 8, SH - FH - ROW, "SD NOT FOUND", TFT_RED, TFT_BLACK);
     }
 
     drawStr(gfx, 0, SH - FH, " ;=UP  .=DOWN  Enter=OK", TFT_DARKGREY, TFT_BLACK);
@@ -504,6 +513,12 @@ void BootMenu::renderSettings() {
             case SF_STA_PWD:
                 snprintf(buf, sizeof(buf), " STA Pwd: %s%s",
                     isEdit ? _editBuffer.c_str() : "****",
+                    isEdit ? "_" : "");
+                drawStr(gfx, 0, y, buf, fg, bg);
+                break;
+            case SF_SOURCE_ID:
+                snprintf(buf, sizeof(buf), " SrcID: %s%s",
+                    isEdit ? _editBuffer.c_str() : _editSettings.sourceId,
                     isEdit ? "_" : "");
                 drawStr(gfx, 0, y, buf, fg, bg);
                 break;
@@ -648,27 +663,26 @@ void BootMenu::renderHelp() {
 
     drawStr(gfx, 0, 0, "=== UARTerm Help ===", TFT_CYAN, TFT_BLACK);
 
+    // S12: content fits the 240x135 screen (previous version overflowed
+    // far below the visible area with ROW=18 spacing).
     const char* lines[] = {
-        " Navigation:",
-        " ; - Up    . - Down",
-        " Enter - Select",
-        " Del - Back  C - Exit",
+        " Nav: ;/. move  Enter=OK",
+        " Del=back  C=exit",
         "",
-        " Monitor mode:",
-        " ; - Baud+  . - Baud-",
-        " / - Swap pins",
-        " R - Rescan   H - Hex",
-        " C - Clear  Del - Menu",
-        " S - SD log  P - Screenshot",
+        " Monitor: ;/. baud  / swap",
+        " R rescan  H hex  C clear",
+        " S SD log  A AIVDO(MQTT)",
+        " P screenshot  Del=menu",
         "",
-        " MQTT modes:",
-        " STA + UART->MQTT",
-        " STA + File->MQTT"
+        " 5 UART->MQTT  6 File->MQTT",
+        " 7 GPS Server TCP:10111",
+        " 8 Help / About"
     };
 
     int n = sizeof(lines) / sizeof(lines[0]);
+    const int rowH = 10;
     for (int i = 0; i < n; i++) {
-        drawStr(gfx, 4, ROW + i * ROW, lines[i], TFT_LIGHTGRAY, TFT_BLACK);
+        drawStr(gfx, 4, 14 + i * rowH, lines[i], TFT_LIGHTGRAY, TFT_BLACK);
     }
 
     // Restore normal text size

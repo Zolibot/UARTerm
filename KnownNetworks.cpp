@@ -59,6 +59,16 @@ void KnownNetworks::add(const char* ssid, const char* password) {
     _count++;
 }
 
+bool KnownNetworks::remove(const char* ssid) {
+    int idx = findIndex(ssid);
+    if (idx < 0) return false;
+    for (int i = idx; i < _count - 1; i++) {
+        _entries[i] = _entries[i + 1];
+    }
+    _count--;
+    return true;
+}
+
 bool KnownNetworks::isKnown(const char* ssid) const {
     return findIndex(ssid) >= 0;
 }

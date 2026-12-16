@@ -27,6 +27,7 @@ public:
 
     void setKnownNetworks(KnownNetworks* kn) { _known = kn; }
     void setScreenshotCallback(void (*cb)()) { _ssCb = cb; }
+    void setSdReady(bool r) { _sdReady = r; }
     void capture(uint16_t* buf) const;
     LGFX_Sprite* getSprite() { return _menuSprite; }
 
@@ -49,6 +50,7 @@ private:
         SF_BAUD, SF_RX, SF_TX,
         SF_AP_SSID, SF_AP_PWD,
         SF_STA_SSID, SF_STA_PWD,
+        SF_SOURCE_ID,
         SF_PORT, SF_SD_LOG,
         SF_SAVE,
         SF_COUNT
@@ -58,13 +60,13 @@ private:
         FT_ENUM, FT_TEXT, FT_PASSWORD, FT_NUM, FT_BOOL, FT_ACTION
     };
 
-    static const unsigned long BAUD_RATES[];
-    static const int BAUD_COUNT;
+    static constexpr int MENU_ITEM_COUNT = 8;
 
     void (*_ssCb)() = nullptr;
     KnownNetworks* _known = nullptr;
     AppSettings* _settings = nullptr;
     AppSettings _editSettings;
+    bool _sdReady = true;
 
     State _state = MAIN_MENU;
     int _selectedMode = MODE_UART_SCANNER;

@@ -84,6 +84,15 @@ void NetManager::update() {
 
     acceptNew();
 
+    // H4: keep _ipStr in sync with the STA address — it may change
+    // after a Wi-Fi reconnect with a new DHCP lease.
+    if (_mode == MODE_STA && WiFi.status() == WL_CONNECTED) {
+        IPAddress ip = WiFi.localIP();
+        char tmp[16];
+        snprintf(tmp, sizeof(tmp), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+        if (strcmp(tmp, _ipStr) != 0) strlcpy(_ipStr, tmp, sizeof(_ipStr));
+    }
+
     unsigned long now = millis();
     if (now - _lastCleanup >= CLEANUP_INTERVAL) {
         _lastCleanup = now;

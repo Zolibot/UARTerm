@@ -21,9 +21,13 @@ public:
     void setDisplayMode(DispMode mode) { _dispMode = mode; }
     void setNetworkInfo(const char* mode, const char* ip, uint16_t port, int clients);
     void setSDLogging(bool on) { _sdLogging = on; }
-    void setSDLogFile(const char* name) { strncpy(_logFileName, name, sizeof(_logFileName) - 1); }
-    void setBottomInfo(const char* str) { strncpy(_bottomText, str, sizeof(_bottomText) - 1); }
+    void setSDLogFile(const char* name) { strlcpy(_logFileName, name, sizeof(_logFileName)); }
+    void setBottomInfo(const char* str) { strlcpy(_bottomText, str, sizeof(_bottomText)); }
+    // H5: override the UART-scanner top bar for non-serial modes (GPS, file send)
+    void setTopBarText(const char* s) { strlcpy(_topBarText, s, sizeof(_topBarText)); }
     void capture(uint16_t* buf) const;
+
+    static constexpr size_t BOTTOM_TEXT_LEN = 42;
 
 private:
     static constexpr int MAX_LINES = 24;
@@ -51,11 +55,12 @@ private:
     DispMode _dispMode = DISP_UART;
     bool _sdLogging = false;
     char _logFileName[16] = "";
+    char _topBarText[40] = "";
     char _netMode[4] = "";
     char _netIP[16] = "";
     uint16_t _netPort = 0;
     int _netClients = 0;
-    char _bottomText[42] = "";
+    char _bottomText[BOTTOM_TEXT_LEN] = "";
 
     void clearLines();
     void newline();
@@ -65,8 +70,8 @@ private:
 };
 
 inline void DisplayManager::setNetworkInfo(const char* mode, const char* ip, uint16_t port, int clients) {
-    strncpy(_netMode, mode, sizeof(_netMode) - 1);
-    strncpy(_netIP, ip, sizeof(_netIP) - 1);
+    strlcpy(_netMode, mode, sizeof(_netMode));
+    strlcpy(_netIP, ip, sizeof(_netIP));
     _netPort = port;
     _netClients = clients;
 }

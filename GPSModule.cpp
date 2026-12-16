@@ -21,7 +21,6 @@ bool GPSModule::feed() {
 
         if (c == '\n') {
             _rawBuf[_rawPos] = '\0';
-            int len = _rawPos;
             _rawPos = 0;
 
             strncpy(_rawRing[_rawHead], _rawBuf, RAW_LINE_MAX - 1);
@@ -29,8 +28,6 @@ bool GPSModule::feed() {
             _rawHead = (_rawHead + 1) % RAW_RING;
             if (_rawHead == _rawTail)
                 _rawTail = (_rawTail + 1) % RAW_RING;
-
-            len = 0;
         }
 
         if (_gps.encode(c)) {

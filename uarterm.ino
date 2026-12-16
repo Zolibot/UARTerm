@@ -1,4 +1,5 @@
 #include <M5Cardputer.h>
+#include <stdarg.h>
 #include "UartScanner.h"
 #include "DisplayManager.h"
 #include "BootMenu.h"
@@ -49,139 +50,133 @@ GPSModule gps;
 AppMode _appMode = APP_BOOT;
 bool _sdLogActive = false;
 unsigned long _lastRender = 0;
+bool _splashActive = false;   // H3: splash screenshot support
 
 // File send state
 File _sendFile;
 unsigned long _lastSendTime = 0;
 unsigned long _totalSent = 0;
 unsigned long _totalLines = 0;
+unsigned long _sendSkipped = 0;   // M5: over-long lines skipped
 char _sendLineBuf[256];
 int _sendLinePos = 0;
+bool _sendLineOverflow = false;
 
-void pumpUart();
-void flushMqttBuffer();
-void reconnectWifi();
-void startMode(AppMode mode);
-void stopMode();
-void takeScreenshot();
-void connectMqttWiFi();
-void gpsLoop();
-void pumpGps();
-
-// ── AIVDO filter ───────────────────────────────────────────
+// ── AIVDO filter ─────────────────────────────────────────────────
 static bool _aivdoFilter = false;
 static char _uartLineBuf[256];
 static int _uartLinePos = 0;
 
-// ── MQTT/connection buffer & recovery ──────────────────────
-static const size_t MQTT_BUF_SIZE = 8192;
-static uint8_t _mqttBuffer[MQTT_BUF_SIZE];
-static size_t _mqttBufHead = 0;
-static size_t _mqttBufTail = 0;
+// ── MQTT line ring buffer (C1) ────────────────────────────────────
+// Replaces the old byte ring: data is stored as complete NMEA lines,
+// so every MQTT publish is exactly one line (server protocol,
+// DOCS.md §4.4). 64 lines × 128 bytes = 8 KB, same budget as before.
+
+static constexpr size_t MQTT_LINE_MAX = 128;
+static constexpr size_t MQTT_RING_LINES = 64;
+static char _mqttLines[MQTT_RING_LINES][MQTT_LINE_MAX];
+static size_t _ringHead = 0;
+static size_t _ringTail = 0;
+static unsigned long _ringDropped = 0;      // M7: drop counter
+static unsigned long _lastFlushMsgAt = 0;   // M3: separate throttles
+static unsigned long _lastPauseMsgAt = 0;
 static unsigned long _lastWiFiReconnect = 0;
-static unsigned long _mqttRecoveryDisplayed = 0;
 
-// ── Keyboard per-mode ─────────────────────────────────────────────
+// Line assembler for UART→MQTT (non-filtered stream)
+static char _mqttAsm[MQTT_LINE_MAX];
+static int _mqttAsmPos = 0;
 
-bool handleUartKeyboard() {
-    M5Cardputer.update();
-    if (!M5Cardputer.Keyboard.isChange()) return false;
-    if (!M5Cardputer.Keyboard.isPressed()) return false;
+// ── Forward declarations ──────────────────────────────────────────
+void pumpUart();
+void flushLineRing();
+void reconnectWifi();
+void startMode(AppMode mode);
+void stopMode();
+void takeScreenshot();
+void gpsLoop();
 
-    auto state = M5Cardputer.Keyboard.keysState();
+// ── Ring buffer helpers ───────────────────────────────────────────
 
-    if (state.del) return true;
-
-    for (auto c : state.word) {
-        if (c == 'p' || c == 'P') { takeScreenshot(); continue; }
-        if (c == ';') {
-            scanner.baudUp();
-            char msg[24];
-            snprintf(msg, sizeof(msg), "Manual %lu baud", scanner.getConfig().baudRate);
-            display.showMessage(msg);
-        }
-        if (c == '.') {
-            scanner.baudDown();
-            char msg[24];
-            snprintf(msg, sizeof(msg), "Manual %lu baud", scanner.getConfig().baudRate);
-            display.showMessage(msg);
-        }
-        if (c == '/') {
-            scanner.swapPins();
-            display.showMessage("Pins swapped");
-        }
-        if (c == 'r' || c == 'R') {
-            if (scanner.isManualOverride()) {
-                scanner.clearManualOverride();
-                display.showMessage("Auto mode restored");
-            } else {
-                scanner.reset();
-                display.showMessage("Rescanning...");
-            }
-        }
-        if (c == 'h' || c == 'H') {
-            display.toggleHexMode();
-            display.showMessage(display.getHexMode() ? "HEX mode" : "TEXT mode");
-        }
-        if (c == 'c' || c == 'C') {
-            display.showMessage("Cleared");
-        }
-        if (c == 's' || c == 'S') {
-            if (_sdLogActive) {
-                sdLogger.end();
-                _sdLogActive = false;
-                display.showMessage("SD log OFF");
-            } else {
-                int modeNum = (_appMode == APP_AP) ? 2 : (_appMode == APP_STA) ? 3 : 1;
-                _sdLogActive = sdLogger.begin(modeNum);
-                if (_sdLogActive) {
-                    char msg[32];
-                    snprintf(msg, sizeof(msg), "SD log ON: %s", sdLogger.getFileName());
-                    display.showMessage(msg);
-                    display.setSDLogFile(sdLogger.getFileName());
-                } else {
-                    display.showMessage("SD log FAILED!");
-                }
-            }
-            display.setSDLogging(_sdLogActive);
-        }
-        if (c == 'a' || c == 'A') {
-            if (_appMode == APP_UART_MQTT || _appMode == APP_FILE_MQTT) {
-                _aivdoFilter = !_aivdoFilter;
-                _uartLinePos = 0;
-                display.showMessage(_aivdoFilter ? "AIVDO filter ON" : "Filter OFF");
-            }
-        }
-    }
-    return false;
+static bool ringEmpty() {
+    return _ringTail == _ringHead;
 }
 
-// ── MQTT buffer flush ────────────────────────────────────
+static size_t ringCount() {
+    return (_ringHead + MQTT_RING_LINES - _ringTail) % MQTT_RING_LINES;
+}
 
-void flushMqttBuffer() {
-    if (!mqtt.isConnected()) return;
-    if (_mqttBufHead == _mqttBufTail) return;
+static void ringPush(const char* line) {
+    size_t next = (_ringHead + 1) % MQTT_RING_LINES;
+    if (next == _ringTail) {
+        // Full — drop the oldest line and count it (M7)
+        _ringTail = (_ringTail + 1) % MQTT_RING_LINES;
+        _ringDropped++;
+    }
+    strlcpy(_mqttLines[_ringHead], line, MQTT_LINE_MAX);
+    _ringHead = next;
+}
 
-    size_t avail = (_mqttBufHead >= _mqttBufTail)
-        ? _mqttBufHead - _mqttBufTail
-        : MQTT_BUF_SIZE - _mqttBufTail + _mqttBufHead;
+static size_t ringPeek(char* buf, size_t maxLen) {
+    if (ringEmpty()) return 0;
+    strlcpy(buf, _mqttLines[_ringTail], maxLen);
+    return strlen(buf);
+}
 
-    uint8_t chunk[256];
-    while (avail > 0 && mqtt.isConnected()) {
-        size_t take = (avail > 255) ? 255 : avail;
-        for (size_t i = 0; i < take; i++) {
-            chunk[i] = _mqttBuffer[_mqttBufTail];
-            _mqttBufTail = (_mqttBufTail + 1) % MQTT_BUF_SIZE;
+static void ringAdvance() {
+    _ringTail = (_ringTail + 1) % MQTT_RING_LINES;
+}
+
+static void ringClear() {
+    _ringHead = 0;
+    _ringTail = 0;
+    _ringDropped = 0;
+}
+
+// ── MQTT line queueing / flushing ─────────────────────────────────
+
+// Queue a complete NMEA line: publish immediately when the connection is
+// up and the backlog is empty, otherwise buffer it (order preserved).
+static void mqttQueueLine(const char* line) {
+    if (mqtt.isConnected() && ringEmpty()) {
+        mqtt.publish(line);
+    } else {
+        ringPush(line);
+    }
+}
+
+// Feed one byte of the raw UART stream into the line assembler.
+static void feedMqttLineAssembler(char c) {
+    if (c == '\n') {
+        _mqttAsm[_mqttAsmPos] = '\0';
+        if (_mqttAsmPos > 0) mqttQueueLine(_mqttAsm);
+        _mqttAsmPos = 0;
+    } else if (c != '\r') {
+        if (_mqttAsmPos < MQTT_LINE_MAX - 1) {
+            _mqttAsm[_mqttAsmPos++] = c;
+        } else {
+            // Pathologically long line — discard the fragment
+            _mqttAsmPos = 0;
+            _ringDropped++;
         }
-        mqtt.publish(chunk, take);
-        avail -= take;
+    }
+}
+
+void flushLineRing() {
+    if (!mqtt.isConnected() || ringEmpty()) return;
+
+    char line[MQTT_LINE_MAX];
+    int drained = 0;
+    while (drained < 16 && !ringEmpty() && mqtt.isConnected()) {
+        size_t len = ringPeek(line, sizeof(line));
+        if (len == 0) break;
+        if (!mqtt.publish(line)) break;   // keep the line for the next try
+        ringAdvance();
+        drained++;
     }
 
-    if (_mqttRecoveryDisplayed == 0 || millis() - _mqttRecoveryDisplayed > 5000) {
-        char msg[40];
-        snprintf(msg, sizeof(msg), "MQTT back! Flushed buffer");
-        display.showMessage(msg);
-        _mqttRecoveryDisplayed = millis();
+    if (drained > 0 && ringEmpty() && millis() - _lastFlushMsgAt > 5000) {
+        display.showMessage("MQTT back! Buffer flushed");
+        _lastFlushMsgAt = millis();
     }
 }
 
@@ -191,29 +186,29 @@ void pumpUart() {
     if (!scanner.isConnected()) return;
 
     auto& uart = scanner.getSerial();
-    uint8_t buf[256];
+    uint8_t buf[512];
     int cnt = 0;
-    bool doFilter = _aivdoFilter && _appMode == APP_UART_MQTT;
-
-    bool mqttActive = (_appMode == APP_UART_MQTT && mqtt.isConnected());
+    bool mqttMode = (_appMode == APP_UART_MQTT);
+    bool doFilter = _aivdoFilter && mqttMode;
 
     if (doFilter) {
-        while (uart.available() && cnt < 256) {
-            uint8_t b = uart.read();
-            char c = (char)b;
+        // Line-based path: assemble lines, keep only AIVDO ones
+        // (M6: process all available lines per pass, no break)
+        while (uart.available() && cnt < 500) {
+            char c = (char)uart.read();
 
             if (c == '\n') {
                 _uartLineBuf[_uartLinePos] = '\0';
                 if (strstr(_uartLineBuf, "AIVDO") != nullptr) {
-                    for (int i = 0; i < _uartLinePos && cnt < 255; i++) {
+                    for (int i = 0; i < _uartLinePos && cnt < 500; i++) {
                         display.addChar(_uartLineBuf[i]);
                         buf[cnt++] = (uint8_t)_uartLineBuf[i];
                     }
                     display.addChar('\n');
                     buf[cnt++] = (uint8_t)'\n';
+                    mqttQueueLine(_uartLineBuf);
                 }
                 _uartLinePos = 0;
-                break;
             } else if (c != '\r') {
                 if (_uartLinePos < 255) {
                     _uartLineBuf[_uartLinePos++] = c;
@@ -221,10 +216,11 @@ void pumpUart() {
             }
         }
     } else {
-        while (uart.available() && cnt < 256) {
+        while (uart.available() && cnt < 512) {
             uint8_t b = uart.read();
             display.addChar((char)b);
             buf[cnt++] = b;
+            if (mqttMode) feedMqttLineAssembler((char)b);
         }
     }
 
@@ -237,95 +233,91 @@ void pumpUart() {
                 network.broadcast(buf, cnt);
             }
         }
-        if (_appMode == APP_UART_MQTT) {
-            if (mqttActive) {
-                // Try to flush any buffered data first, then publish live
-                flushMqttBuffer();
-                mqtt.publish(buf, cnt);
-            } else {
-                // Buffer data when MQTT is down
-                for (int i = 0; i < cnt; i++) {
-                    size_t next = (_mqttBufHead + 1) % MQTT_BUF_SIZE;
-                    if (next != _mqttBufTail) {
-                        _mqttBuffer[_mqttBufHead] = buf[i];
-                        _mqttBufHead = next;
-                    } else {
-                        // Buffer full — overwrite oldest (advance tail)
-                        _mqttBufHead = next;
-                        _mqttBufTail = (_mqttBufTail + 1) % MQTT_BUF_SIZE;
-                    }
-                }
-            }
-        }
     }
 }
 
-// ── WiFi + MQTT connection helper ────────────────────────────────
+// ── Wi-Fi helpers ─────────────────────────────────────────────────
+
+// S2: single implementation of the disconnect/reinit sequence.
+static void connectWifiBlocking(const char* ssid, const char* pass,
+                                unsigned long timeoutMs) {
+    WiFi.disconnect(true, true);
+    WiFi.mode(WIFI_OFF);
+    delay(500);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ssid, pass);
+
+    unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs) {
+        delay(100);
+    }
+}
 
 void reconnectWifi() {
     if (WiFi.status() == WL_CONNECTED) return;
 
     unsigned long now = millis();
-    if (now - _lastWiFiReconnect < 10000) return;
+    if (now - _lastWiFiReconnect < AppConst::WIFI_RECONNECT_INTERVAL_MS) return;
     _lastWiFiReconnect = now;
 
-    WiFi.disconnect(true, true);
-    WiFi.mode(WIFI_OFF);
-    delay(500);
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(appSettings.staSsid, appSettings.staPassword);
+    connectWifiBlocking(appSettings.staSsid, appSettings.staPassword, 0);
 
     display.showMessage("WiFi lost, reconnecting...");
 }
 
-void connectMqttWiFi() {
+// ── Shared UI / flow helpers ──────────────────────────────────────
+
+// S10: single implementation of the full-screen connection message.
+static void drawStatusScreen(const char* title, const char* line2) {
     auto& gfx = M5Cardputer.Display;
     gfx.fillScreen(TFT_BLACK);
     gfx.setTextSize(2);
     gfx.setTextColor(TFT_WHITE, TFT_BLACK);
     gfx.setCursor(10, 20);
-    gfx.println("Connecting STA...");
-    gfx.setCursor(10, 42);
-    gfx.print(appSettings.staSsid);
-    gfx.setCursor(10, 64);
-    gfx.print("then MQTT...");
-
-    // Exact same pattern as NetManager::beginSTA()
-    WiFi.disconnect(true, true);
-    WiFi.mode(WIFI_OFF);
-    delay(500);
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(appSettings.staSsid, appSettings.staPassword);
-
-    unsigned long timeout = millis() + 20000;
-    while (WiFi.status() != WL_CONNECTED && millis() < timeout) {
-        delay(100);
-        static unsigned long lastDot = 0;
-        if (millis() - lastDot > 500) {
-            lastDot = millis();
-            gfx.print(".");
-        }
+    gfx.println(title);
+    if (line2 && line2[0]) {
+        gfx.setCursor(10, 42);
+        gfx.print(line2);
     }
+}
+
+static void failToBoot(bool retryPwd) {
+    _appMode = APP_BOOT;
+    if (retryPwd) bootMenu.retryPassword();
+    else bootMenu.reset();
+}
+
+// S5: safe bottom-bar formatting (vsnprintf into a fixed buffer).
+static char _bottomBuf[AppConst::BOTTOM_INFO_LEN];
+static void bottomBar(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(_bottomBuf, sizeof(_bottomBuf), fmt, ap);
+    va_end(ap);
+    display.setBottomInfo(_bottomBuf);
+}
+
+// Connect Wi-Fi + MQTT for the MQTT modes. Returns true when the MQTT
+// session is established (the auto-reconnect in mqtt.loop() takes over
+// later on).
+static bool connectMqttSession() {
+    drawStatusScreen("Connecting STA...", appSettings.staSsid);
+    connectWifiBlocking(appSettings.staSsid, appSettings.staPassword, 20000);
 
     if (WiFi.status() != WL_CONNECTED) {
-        gfx.fillScreen(TFT_BLACK);
-        gfx.setTextColor(TFT_RED, TFT_BLACK);
-        gfx.setCursor(10, 20);
-        gfx.print("WiFi failed!");
-        gfx.setCursor(10, 42);
-        gfx.setTextColor(TFT_WHITE, TFT_BLACK);
-        gfx.print("Status: ");
-        gfx.print(WiFi.status());
-        delay(3000);
-        return;
+        drawStatusScreen("WiFi failed!", "");
+        delay(2000);
+        return false;
     }
 
-    // Wait for IP stack to be ready
-    delay(500);
-    while (WiFi.localIP() == IPAddress(0, 0, 0, 0) && millis() < 3000) {
+    // M1 fix: relative timeout (was comparing against absolute millis())
+    unsigned long ipStart = millis();
+    while (WiFi.localIP() == IPAddress(0, 0, 0, 0) && millis() - ipStart < 3000) {
         delay(100);
     }
 
+    // H2: the network is saved to known.cfg only after a successful
+    // Wi-Fi association (password proven correct).
     knownNetworks.add(appSettings.staSsid, appSettings.staPassword);
     knownNetworks.save();
 
@@ -334,225 +326,188 @@ void connectMqttWiFi() {
 
     mqtt.begin(MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASS, MQTT_CLIENT_ID,
                topic);
+
+    mqtt.connect();
+    unsigned long mqttTimeout = millis() + 15000;
+    while (!mqtt.isConnected() && millis() < mqttTimeout) {
+        delay(100);
+        mqtt.loop();
+    }
+    return mqtt.isConnected();
+}
+
+static const char* mqttFailMessage() {
+    static char msg[48];
+    snprintf(msg, sizeof(msg), "MQTT fail: %s", mqtt.getLastError());
+    return msg;
 }
 
 // ── Mode management ───────────────────────────────────────────────
+
+static void startScanner() {
+    display.setDisplayMode(DisplayManager::DISP_UART);
+    display.setTopBarText("");
+    display.setBottomInfo("");
+    display.showMessage("UART Scanner: awaiting G1/G2...");
+    scanner.begin();
+    scanner.setNonBlockingDetect(false);   // L1: precise blocking detect OK here
+}
+
+static void startAp() {
+    const char* ssid = appSettings.apSsid[0] ? appSettings.apSsid : "Cardputer_UART";
+    const char* pass = appSettings.apPassword;
+    uint16_t port = appSettings.tcpPort ? appSettings.tcpPort : AppConst::TCP_PORT_DEFAULT;
+
+    drawStatusScreen("Starting AP...", ssid);
+
+    if (!network.beginAP(ssid, pass[0] ? pass : nullptr, port)) {
+        display.showMessage("AP failed!");
+        delay(2000);
+        failToBoot(false);
+        return;
+    }
+
+    display.setDisplayMode(DisplayManager::DISP_NETWORK);
+    display.setNetworkInfo("AP", network.getIPStr(), network.getPort(), 0);
+    display.setTopBarText("");
+
+    scanner.begin();
+    scanner.setNonBlockingDetect(true);    // L1: never block the TCP server
+
+    if (appSettings.sdLogging) {
+        _sdLogActive = sdLogger.begin(2);
+        display.setSDLogging(_sdLogActive);
+        if (_sdLogActive) display.setSDLogFile(sdLogger.getFileName());
+    }
+}
+
+static void startSta() {
+    drawStatusScreen("Connecting to", appSettings.staSsid);
+
+    if (!network.beginSTA(appSettings.staSsid, appSettings.staPassword,
+                          appSettings.tcpPort ? appSettings.tcpPort
+                                              : AppConst::TCP_PORT_DEFAULT)) {
+        drawStatusScreen("Connection failed!", appSettings.staSsid);
+        delay(2000);
+        // H2: drop the bad entry so the next scan asks for the password
+        knownNetworks.remove(appSettings.staSsid);
+        knownNetworks.save();
+        appSettings.staPassword[0] = '\0';
+        failToBoot(true);
+        return;
+    }
+
+    knownNetworks.add(appSettings.staSsid, appSettings.staPassword);
+    knownNetworks.save();
+
+    display.setDisplayMode(DisplayManager::DISP_NETWORK);
+    display.setNetworkInfo("STA", network.getIPStr(), network.getPort(), 0);
+    display.setTopBarText("");
+
+    scanner.begin();
+    scanner.setNonBlockingDetect(true);
+
+    if (appSettings.sdLogging) {
+        _sdLogActive = sdLogger.begin(3);
+        display.setSDLogging(_sdLogActive);
+        if (_sdLogActive) display.setSDLogFile(sdLogger.getFileName());
+    }
+}
+
+static void startUartMqtt() {
+    display.setDisplayMode(DisplayManager::DISP_UART);
+    display.setTopBarText("");
+    display.setBottomInfo("MQTT connecting...");
+    display.showMessage("UART -> MQTT mode");
+
+    if (!connectMqttSession()) {
+        display.showMessage("WiFi failed, back to menu");
+        delay(2000);
+        failToBoot(false);
+        return;
+    }
+
+    display.showMessage(mqtt.isConnected() ? "MQTT connected!"
+                                           : mqttFailMessage());
+    display.setBottomInfo("MQTT mode");
+    scanner.begin();
+    scanner.setNonBlockingDetect(true);
+}
+
+static void startFileMqtt() {
+    display.setDisplayMode(DisplayManager::DISP_UART);
+    display.setTopBarText("FILE->MQTT");    // H5: no fake scanner status
+    display.setBottomInfo("File->MQTT connecting...");
+    display.showMessage("File -> MQTT mode");
+
+    if (!connectMqttSession()) {
+        display.showMessage("WiFi failed, back to menu");
+        delay(2000);
+        failToBoot(false);
+        return;
+    }
+
+    display.showMessage(mqtt.isConnected() ? "MQTT connected!"
+                                           : mqttFailMessage());
+
+    _sendFile = SD.open(SEND_FILE_PATH, FILE_READ);
+    if (!_sendFile) {
+        display.showMessage("File not found!");
+        display.showMessage(SEND_FILE_PATH);
+    } else {
+        display.showMessage("File opened, sending...");
+    }
+
+    _totalSent = 0;
+    _totalLines = 0;
+    _sendSkipped = 0;
+    _lastSendTime = 0;
+    _sendLinePos = 0;
+    _sendLineOverflow = false;
+
+    display.setBottomInfo("File->MQTT");
+}
+
+static void startGps() {
+    display.setDisplayMode(DisplayManager::DISP_UART);
+    display.setTopBarText("GPS 115200 G15/G13");   // H5
+    display.setBottomInfo("");
+    display.showMessage("GPS Server mode");
+
+    if (!network.beginSTA(appSettings.staSsid, appSettings.staPassword,
+                          AppConst::GPS_TCP_PORT)) {
+        display.showMessage("Connection failed!");
+        delay(2000);
+        // M9 + H2: same recovery as STA mode
+        knownNetworks.remove(appSettings.staSsid);
+        knownNetworks.save();
+        appSettings.staPassword[0] = '\0';
+        failToBoot(true);
+        return;
+    }
+
+    knownNetworks.add(appSettings.staSsid, appSettings.staPassword);
+    knownNetworks.save();
+
+    gps.begin();
+
+    char msg[40];
+    snprintf(msg, sizeof(msg), "GPS NMEA on TCP:%u", AppConst::GPS_TCP_PORT);
+    display.showMessage(msg);
+}
 
 void startMode(AppMode mode) {
     stopMode();
     _appMode = mode;
 
     switch (mode) {
-        case APP_SCANNER:
-            display.setDisplayMode(DisplayManager::DISP_UART);
-            display.setBottomInfo("");
-            display.showMessage("UART Scanner mode");
-            display.showMessage("Awaiting signal on G1/G2...");
-            scanner.begin();
-            break;
-
-        case APP_AP: {
-            const char* ssid = appSettings.apSsid[0] ? appSettings.apSsid : "Cardputer_UART";
-            const char* pass = appSettings.apPassword;
-            uint16_t port = appSettings.tcpPort ? appSettings.tcpPort : 8888;
-
-            {
-                auto& gfx = M5Cardputer.Display;
-                gfx.fillScreen(TFT_BLACK);
-                gfx.setTextSize(2);
-                gfx.setTextColor(TFT_WHITE, TFT_BLACK);
-                gfx.setCursor(10, 20);
-                gfx.println("Starting AP...");
-                gfx.setCursor(10, 42);
-                gfx.print(ssid);
-            }
-
-            if (!network.beginAP(ssid, pass[0] ? pass : nullptr, port)) {
-                display.showMessage("AP failed!");
-                delay(2000);
-                _appMode = APP_BOOT;
-                bootMenu.reset();
-                return;
-            }
-
-            display.setDisplayMode(DisplayManager::DISP_NETWORK);
-            display.setNetworkInfo("AP", network.getIPStr(), network.getPort(), 0);
-
-            scanner.begin();
-
-            if (appSettings.sdLogging) {
-                _sdLogActive = sdLogger.begin(2);
-                display.setSDLogging(_sdLogActive);
-                if (_sdLogActive) display.setSDLogFile(sdLogger.getFileName());
-            }
-            break;
-        }
-
-        case APP_STA:
-            {
-                auto& gfx = M5Cardputer.Display;
-                gfx.fillScreen(TFT_BLACK);
-                gfx.setTextSize(2);
-                gfx.setTextColor(TFT_WHITE, TFT_BLACK);
-                gfx.setCursor(10, 20);
-                gfx.println("Connecting to");
-                gfx.setCursor(10, 42);
-                gfx.print(appSettings.staSsid);
-            }
-
-            if (!network.beginSTA(appSettings.staSsid, appSettings.staPassword,
-                                  appSettings.tcpPort ? appSettings.tcpPort : 8888)) {
-                auto& gfx = M5Cardputer.Display;
-                gfx.fillScreen(TFT_BLACK);
-                gfx.setTextSize(2);
-                gfx.setTextColor(TFT_RED, TFT_BLACK);
-                gfx.setCursor(10, 20);
-                gfx.print("Connection");
-                gfx.setCursor(10, 42);
-                gfx.print("failed!");
-                gfx.setCursor(10, 64);
-                gfx.setTextColor(TFT_WHITE, TFT_BLACK);
-                gfx.print(appSettings.staSsid);
-                delay(2000);
-                appSettings.staPassword[0] = '\0';
-                _appMode = APP_BOOT;
-                bootMenu.retryPassword();
-                return;
-            }
-
-            knownNetworks.add(appSettings.staSsid, appSettings.staPassword);
-            knownNetworks.save();
-
-            display.setDisplayMode(DisplayManager::DISP_NETWORK);
-            display.setNetworkInfo("STA", network.getIPStr(), network.getPort(), 0);
-
-            scanner.begin();
-
-            if (appSettings.sdLogging) {
-                _sdLogActive = sdLogger.begin(3);
-                display.setSDLogging(_sdLogActive);
-                if (_sdLogActive) display.setSDLogFile(sdLogger.getFileName());
-            }
-            break;
-
-        case APP_FILE_MQTT:
-            display.setDisplayMode(DisplayManager::DISP_UART);
-            display.setBottomInfo("File->MQTT connecting...");
-            display.showMessage("File -> MQTT mode");
-            display.showMessage(SEND_FILE_PATH);
-
-            connectMqttWiFi();
-
-            if (WiFi.status() != WL_CONNECTED) {
-                display.showMessage("WiFi failed, back to menu");
-                delay(2000);
-                _appMode = APP_BOOT;
-                bootMenu.reset();
-                return;
-            }
-
-            display.showMessage("WiFi OK, connecting MQTT...");
-            mqtt.connect();
-
-            {
-                unsigned long mqttTimeout = millis() + 15000;
-                while (!mqtt.isConnected() && millis() < mqttTimeout) {
-                    delay(100);
-                    mqtt.loop();
-                }
-            }
-
-            if (mqtt.isConnected()) {
-                display.showMessage("MQTT connected!");
-            } else {
-                char msg[48];
-                snprintf(msg, sizeof(msg), "MQTT fail: %s", mqtt.getLastError());
-                display.showMessage(msg);
-            }
-
-            _sendFile = SD.open(SEND_FILE_PATH, FILE_READ);
-            if (!_sendFile) {
-                display.showMessage("File not found!");
-                display.showMessage(SEND_FILE_PATH);
-            } else {
-                char msg[40];
-                snprintf(msg, sizeof(msg), "File opened, sending...");
-                display.showMessage(msg);
-            }
-
-            _totalSent = 0;
-            _totalLines = 0;
-            _lastSendTime = 0;
-            _sendLinePos = 0;
-
-            display.setBottomInfo("File->MQTT");
-            break;
-
-        case APP_UART_MQTT:
-            display.setDisplayMode(DisplayManager::DISP_UART);
-            display.setBottomInfo("MQTT connecting...");
-            display.showMessage("UART -> MQTT mode");
-            display.showMessage("Connecting WiFi + MQTT...");
-
-            connectMqttWiFi();
-
-            if (WiFi.status() != WL_CONNECTED) {
-                display.showMessage("WiFi failed, back to menu");
-                delay(2000);
-                _appMode = APP_BOOT;
-                bootMenu.reset();
-                return;
-            }
-
-            display.showMessage("WiFi OK, connecting MQTT...");
-            mqtt.connect();
-
-            {
-                unsigned long mqttTimeout = millis() + 15000;
-                while (!mqtt.isConnected() && millis() < mqttTimeout) {
-                    delay(100);
-                    mqtt.loop();
-                }
-            }
-
-            if (mqtt.isConnected()) {
-                display.showMessage("MQTT connected!");
-            } else {
-                char msg[48];
-                snprintf(msg, sizeof(msg), "MQTT fail: %s", mqtt.getLastError());
-                display.showMessage(msg);
-            }
-
-            display.setBottomInfo("MQTT mode");
-            scanner.begin();
-            break;
-
-        case APP_GPS:
-            display.setDisplayMode(DisplayManager::DISP_UART);
-            display.setBottomInfo("");
-            display.showMessage("GPS Server mode");
-            display.showMessage("Connecting WiFi...");
-
-            if (!network.beginSTA(appSettings.staSsid, appSettings.staPassword,
-                                  10111)) {
-                display.showMessage("Connection failed!");
-                display.showMessage(appSettings.staSsid);
-                delay(2000);
-                _appMode = APP_BOOT;
-                bootMenu.reset();
-                return;
-            }
-
-            knownNetworks.add(appSettings.staSsid, appSettings.staPassword);
-            knownNetworks.save();
-
-            display.showMessage("WiFi OK, starting GPS...");
-            gps.begin();
-            display.showMessage("GPS NMEA streaming on TCP:10111");
-            break;
-
-        default:
-            break;
+        case APP_SCANNER:   startScanner();   break;
+        case APP_AP:        startAp();        break;
+        case APP_STA:       startSta();       break;
+        case APP_UART_MQTT: startUartMqtt();  break;
+        case APP_FILE_MQTT: startFileMqtt();  break;
+        case APP_GPS:       startGps();       break;
+        default: break;
     }
 }
 
@@ -572,6 +527,10 @@ void stopMode() {
         _sendFile.close();
     }
 
+    ringClear();
+    _mqttAsmPos = 0;
+    _uartLinePos = 0;
+
     WiFi.mode(WIFI_OFF);
 }
 
@@ -581,35 +540,22 @@ void handleBootMenuEnter() {
     if (bootMenu.isConfirmed()) {
         int mode = bootMenu.getSelectedMode();
 
+        // H2: persist settings, but NOT to known.cfg — the password is
+        // proven correct only after a successful connection (see start*).
         if (bootMenu.isSettingsDirty()) {
             if (settingsMan.isReady()) {
                 settingsMan.save(appSettings);
-                knownNetworks.add(appSettings.staSsid, appSettings.staPassword);
-                knownNetworks.save();
             }
         }
 
         switch (mode) {
-            case BootMenu::MODE_UART_SCANNER:
-                startMode(APP_SCANNER);
-                break;
-            case BootMenu::MODE_AP_SERVER:
-                startMode(APP_AP);
-                break;
-            case BootMenu::MODE_STA_SERVER:
-                startMode(APP_STA);
-                break;
-            case BootMenu::MODE_UART_MQTT:
-                startMode(APP_UART_MQTT);
-                break;
-            case BootMenu::MODE_FILE_MQTT:
-                startMode(APP_FILE_MQTT);
-                break;
-            case BootMenu::MODE_GPS:
-                startMode(APP_GPS);
-                break;
-            case BootMenu::MODE_SETTINGS:
-                break;
+            case BootMenu::MODE_UART_SCANNER: startMode(APP_SCANNER);   break;
+            case BootMenu::MODE_AP_SERVER:    startMode(APP_AP);        break;
+            case BootMenu::MODE_STA_SERVER:   startMode(APP_STA);       break;
+            case BootMenu::MODE_UART_MQTT:   startMode(APP_UART_MQTT); break;
+            case BootMenu::MODE_FILE_MQTT:   startMode(APP_FILE_MQTT); break;
+            case BootMenu::MODE_GPS:         startMode(APP_GPS);        break;
+            case BootMenu::MODE_SETTINGS:    break;
         }
     }
 }
@@ -629,7 +575,13 @@ void takeScreenshot() {
     if (!pixels) { display.showMessage("SS: no mem"); return; }
 
     if (_appMode == APP_BOOT) {
-        bootMenu.capture(pixels);
+        // H3: during the splash the picture is drawn directly on the
+        // display — the menu sprite is still black.
+        if (_splashActive) {
+            M5Cardputer.Display.readRect(0, 0, w, h, pixels);
+        } else {
+            bootMenu.capture(pixels);
+        }
     } else if (_appMode == APP_GPS) {
         M5Cardputer.Display.readRect(0, 0, w, h, pixels);
     } else {
@@ -702,10 +654,15 @@ void takeScreenshot() {
 
 void sendLine() {
     _sendLineBuf[_sendLinePos] = '\0';
+    bool skip = _sendLineOverflow;
     _sendLinePos = 0;
+    _sendLineOverflow = false;
 
     if (strlen(_sendLineBuf) > 0) {
         _totalLines++;
+        // M5: over-long lines are skipped whole instead of being split
+        // into two partial MQTT messages.
+        if (skip) { _sendSkipped++; return; }
         if (_aivdoFilter && strstr(_sendLineBuf, "AIVDO") == nullptr) {
             return;
         }
@@ -722,9 +679,9 @@ void processFileSend() {
 
     // Pause file reading if MQTT is disconnected
     if (!mqtt.isConnected()) {
-        if (_mqttRecoveryDisplayed == 0 || millis() - _mqttRecoveryDisplayed > 10000) {
+        if (millis() - _lastPauseMsgAt > 10000) {
             display.showMessage("MQTT lost, pausing...");
-            _mqttRecoveryDisplayed = millis();
+            _lastPauseMsgAt = millis();
         }
         return;
     }
@@ -743,11 +700,11 @@ void processFileSend() {
 
         if (c == '\r') continue;
 
-        if (_sendLinePos >= (int)sizeof(_sendLineBuf) - 1) {
-            sendLine();
+        if (_sendLinePos < (int)sizeof(_sendLineBuf) - 1) {
+            _sendLineBuf[_sendLinePos++] = c;
+        } else {
+            _sendLineOverflow = true;   // keep reading, discard the rest
         }
-
-        _sendLineBuf[_sendLinePos++] = c;
     }
 
     if (!_sendFile.available()) {
@@ -790,18 +747,90 @@ void gpsLoop() {
     gps.feed();
     pumpGps();
 
-    {
-        char bottomInfo[42];
-        const char* st = (WiFi.status() == WL_CONNECTED) ? "STA" : "WiFi...";
-        snprintf(bottomInfo, sizeof(bottomInfo), "%s %s %s:%u C:%d",
-            st, appSettings.staSsid, network.getIPStr(), network.getPort(), network.getClientCount());
-        display.setBottomInfo(bottomInfo);
-    }
+    const char* st = (WiFi.status() == WL_CONNECTED) ? "STA" : "WiFi...";
+    bottomBar("%s %s %s:%u C:%d",
+        st, appSettings.staSsid, network.getIPStr(), network.getPort(),
+        network.getClientCount());
 
     if (millis() - _lastRender > 50) {
         display.render(scanner);
         _lastRender = millis();
     }
+}
+
+// ── Keyboard per-mode (H6: key × mode matrix) ─────────────────────
+
+bool handleUartKeyboard() {
+    M5Cardputer.update();
+    if (!M5Cardputer.Keyboard.isChange()) return false;
+    if (!M5Cardputer.Keyboard.isPressed()) return false;
+
+    auto state = M5Cardputer.Keyboard.keysState();
+
+    if (state.del) return true;
+
+    // Keys that act on the UART scanner are only meaningful while a
+    // scanner is actually running (modes 1, 2, 3, 5).
+    bool scannerActive = (_appMode == APP_SCANNER || _appMode == APP_AP ||
+                          _appMode == APP_STA || _appMode == APP_UART_MQTT);
+    bool mqttMode = (_appMode == APP_UART_MQTT || _appMode == APP_FILE_MQTT);
+
+    for (auto c : state.word) {
+        if (c == 'p' || c == 'P') { takeScreenshot(); continue; }
+
+        if ((c == ';' || c == '.') && scannerActive) {
+            if (c == ';') scanner.baudUp();
+            else scanner.baudDown();
+            char msg[24];
+            snprintf(msg, sizeof(msg), "Manual %lu baud", scanner.getConfig().baudRate);
+            display.showMessage(msg);
+        }
+        if (c == '/' && scannerActive) {
+            scanner.swapPins();
+            display.showMessage("Pins swapped");
+        }
+        if ((c == 'r' || c == 'R') && scannerActive) {
+            if (scanner.isManualOverride()) {
+                scanner.clearManualOverride();
+                display.showMessage("Auto mode restored");
+            } else {
+                scanner.reset();
+                display.showMessage("Rescanning...");
+            }
+        }
+        if (c == 'h' || c == 'H') {
+            display.toggleHexMode();
+            display.showMessage(display.getHexMode() ? "HEX mode" : "TEXT mode");
+        }
+        if (c == 'c' || c == 'C') {
+            display.showMessage("Cleared");
+        }
+        if ((c == 's' || c == 'S') && scannerActive) {
+            if (_sdLogActive) {
+                sdLogger.end();
+                _sdLogActive = false;
+                display.showMessage("SD log OFF");
+            } else {
+                int modeNum = (_appMode == APP_AP) ? 2 : (_appMode == APP_STA) ? 3 : 1;
+                _sdLogActive = sdLogger.begin(modeNum);
+                if (_sdLogActive) {
+                    char msg[32];
+                    snprintf(msg, sizeof(msg), "SD log ON: %s", sdLogger.getFileName());
+                    display.showMessage(msg);
+                    display.setSDLogFile(sdLogger.getFileName());
+                } else {
+                    display.showMessage("SD log FAILED!");
+                }
+            }
+            display.setSDLogging(_sdLogActive);
+        }
+        if ((c == 'a' || c == 'A') && mqttMode) {
+            _aivdoFilter = !_aivdoFilter;
+            _uartLinePos = 0;
+            display.showMessage(_aivdoFilter ? "AIVDO filter ON" : "Filter OFF");
+        }
+    }
+    return false;
 }
 
 // ── Arduino entry points ──────────────────────────────────────────
@@ -826,6 +855,7 @@ static void showSplash() {
 
     gfx->pushSprite(0, 0);
 
+    _splashActive = true;    // H3
     unsigned long start = millis();
     while (millis() - start < 2500) {
         M5Cardputer.update();
@@ -837,6 +867,7 @@ static void showSplash() {
         }
         delay(20);
     }
+    _splashActive = false;
 }
 
 void setup() {
@@ -854,6 +885,10 @@ void setup() {
     bootMenu.begin(appSettings);
     bootMenu.setKnownNetworks(&knownNetworks);
     bootMenu.setScreenshotCallback(takeScreenshot);
+    bootMenu.setSdReady(settingsMan.isReady());   // L5
+
+    // C2: keep the UART pump alive during MQTT connect waits
+    mqtt.setPumpCallback(pumpUart);
 
     showSplash();
 
@@ -885,13 +920,9 @@ void loop() {
             network.update();
             pumpUart();
 
-            {
-                char bottomInfo[42];
-                const char* ssid = appSettings.apSsid;
-                snprintf(bottomInfo, sizeof(bottomInfo), "AP %s %s:%u C:%d",
-                    ssid, network.getIPStr(), network.getPort(), network.getClientCount());
-                display.setBottomInfo(bottomInfo);
-            }
+            bottomBar("AP %s %s:%u C:%d",
+                appSettings.apSsid, network.getIPStr(), network.getPort(),
+                network.getClientCount());
 
             if (millis() - _lastRender > 50) {
                 display.render(scanner);
@@ -906,13 +937,10 @@ void loop() {
             network.update();
             pumpUart();
 
-            {
-                char bottomInfo[42];
-                const char* st = (WiFi.status() == WL_CONNECTED) ? "STA" : "WiFi...";
-                snprintf(bottomInfo, sizeof(bottomInfo), "%s %s %s:%u C:%d",
-                    st, appSettings.staSsid, network.getIPStr(), network.getPort(), network.getClientCount());
-                display.setBottomInfo(bottomInfo);
-            }
+            bottomBar("%s %s %s:%u C:%d",
+                (WiFi.status() == WL_CONNECTED) ? "STA" : "WiFi...",
+                appSettings.staSsid, network.getIPStr(), network.getPort(),
+                network.getClientCount());
 
             if (millis() - _lastRender > 50) {
                 display.render(scanner);
@@ -925,20 +953,14 @@ void loop() {
             scanner.update();
             reconnectWifi();
             mqtt.loop();
-            if (mqtt.isConnected()) flushMqttBuffer();
+            if (mqtt.isConnected()) flushLineRing();
             pumpUart();
 
-            {
-                char bottomInfo[42];
-                const char* st = mqtt.isConnected() ? "OK" :
-                    (WiFi.status() == WL_CONNECTED ? "MQTT..." : "WiFi...");
-                unsigned long bufAvail = (_mqttBufHead >= _mqttBufTail)
-                    ? _mqttBufHead - _mqttBufTail
-                    : MQTT_BUF_SIZE - _mqttBufTail + _mqttBufHead;
-                snprintf(bottomInfo, sizeof(bottomInfo), "UART->MQTT %s%s buf:%lu sent:%lu",
-                    st, _aivdoFilter ? " AIVDO" : "", bufAvail, mqtt.getPublished());
-                display.setBottomInfo(bottomInfo);
-            }
+            bottomBar("UART->MQTT %s%s buf:%u drop:%lu sent:%lu",
+                mqtt.isConnected() ? "OK" :
+                    (WiFi.status() == WL_CONNECTED ? "MQTT..." : "WiFi..."),
+                _aivdoFilter ? " AIVDO" : "",
+                (unsigned)ringCount(), _ringDropped, mqtt.getPublished());
 
             if (millis() - _lastRender > 50) {
                 display.render(scanner);
@@ -952,14 +974,12 @@ void loop() {
             mqtt.loop();
             processFileSend();
 
-            {
-                char bottomInfo[42];
-                const char* st = mqtt.isConnected() ? "OK" :
-                    (WiFi.status() == WL_CONNECTED ? "MQTT..." : "WiFi...");
-                snprintf(bottomInfo, sizeof(bottomInfo), "File->MQTT %s%s %lu/%lu",
-                    st, _aivdoFilter ? " AIVDO" : "", _totalSent, _totalLines);
-                display.setBottomInfo(bottomInfo);
-            }
+            bottomBar("File->MQTT %s%s %lu/%lu%s",
+                mqtt.isConnected() ? "OK" :
+                    (WiFi.status() == WL_CONNECTED ? "MQTT..." : "WiFi..."),
+                _aivdoFilter ? " AIVDO" : "",
+                _totalSent, _totalLines,
+                _sendSkipped ? " skip" : "");
 
             if (millis() - _lastRender > 100) {
                 display.render(scanner);

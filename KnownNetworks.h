@@ -10,6 +10,7 @@ public:
     bool load();
     bool save();
     void add(const char* ssid, const char* password);
+    bool remove(const char* ssid);
     bool isKnown(const char* ssid) const;
     const char* getPassword(const char* ssid) const;
     int count() const { return _count; }

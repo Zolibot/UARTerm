@@ -116,8 +116,10 @@ void DisplayManager::renderTopBar(const UartScanner& scanner) {
     auto& cfg = scanner.getConfig();
     auto state = scanner.getState();
 
-    // Always show UART state
-    if (scanner.isConnected()) {
+    // H5: non-serial modes override the scanner status
+    if (_topBarText[0]) {
+        strlcpy(buf, _topBarText, sizeof(buf));
+    } else if (scanner.isConnected()) {
         snprintf(buf, sizeof(buf), "%sTX:G%d RX:G%d %lu",
             scanner.isManualOverride() ? "MAN " : "",
             cfg.txPin, cfg.rxPin, cfg.baudRate);

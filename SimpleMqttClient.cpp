@@ -12,6 +12,7 @@ void SimpleMqttClient::begin(const char* host, uint16_t port,
     _state = STATE_DISCONNECTED;
     _published = 0;
     _lastConnectAttempt = 0;
+    _lastActivity = 0;
     _lastError[0] = '\0';
 }
 
@@ -25,7 +26,9 @@ bool SimpleMqttClient::connect() {
 
     _client.stop();
 
-    if (!_client.connect(_host, _port, 5000)) {
+    // C2: reduced TCP timeout — with the pump callback active the main
+    // loop keeps serving UART/display/keyboard during the wait.
+    if (!_client.connect(_host, _port, TCP_CONNECT_TIMEOUT_MS)) {
         snprintf(_lastError, sizeof(_lastError), "TCP fail");
         _state = STATE_ERROR;
         return false;
@@ -131,6 +134,7 @@ bool SimpleMqttClient::connect() {
 
     _state = STATE_CONNECTED;
     _lastError[0] = '\0';
+    _lastActivity = millis();
     return true;
 }
 
@@ -172,6 +176,7 @@ bool SimpleMqttClient::publish(const uint8_t* data, size_t len) {
     if (ok) {
         _published++;
         _lastPub = millis();
+        _lastActivity = millis();
     } else {
         snprintf(_lastError, sizeof(_lastError), "Publish write failed");
         _state = STATE_ERROR;
@@ -185,10 +190,17 @@ bool SimpleMqttClient::publish(const uint8_t* data, size_t len) {
 
 bool SimpleMqttClient::sendPacket(const uint8_t* data, size_t len) {
     size_t sent = 0;
+    // C3: hard timeout — a full TCP send buffer with a silent peer must
+    // never spin forever and freeze the whole firmware.
+    unsigned long start = millis();
     while (sent < len) {
+        if (millis() - start > SEND_TIMEOUT_MS) {
+            snprintf(_lastError, sizeof(_lastError), "Send timeout");
+            return false;
+        }
         int ret = _client.write(data + sent, len - sent);
         if (ret <= 0) {
-            if (_client.getWriteError()) return false;
+            if (_client.getWriteError() || !_client.connected()) return false;
             delay(1);
             continue;
         }
@@ -217,7 +229,8 @@ bool SimpleMqttClient::readBytes(uint8_t* buf, size_t len, unsigned long timeout
             if (b < 0) { delay(1); continue; }
             buf[pos++] = (uint8_t)b;
         } else {
-            delay(1);
+            // C2: keep the main loop alive while waiting for CONNACK
+            pump();
         }
     }
     return pos == len;

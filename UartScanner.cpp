@@ -1,11 +1,5 @@
 #include "UartScanner.h"
 
-const unsigned long UartScanner::BAUD_RATES[] = {
-    300, 1200, 2400, 4800, 9600, 19200, 38400, 57600,
-    115200, 230400, 460800, 921600
-};
-const int UartScanner::BAUD_COUNT = sizeof(BAUD_RATES) / sizeof(BAUD_RATES[0]);
-
 UartScanner::UartScanner(int pinA, int pinB)
     : _pinA(pinA), _pinB(pinB), _serial(2)
 {}
@@ -20,6 +14,7 @@ void UartScanner::begin() {
     _bestScore = 0;
     _bestBaudIdx = -1;
     _scanPos = 0;
+    _detectActive = false;
 }
 
 void UartScanner::reset() {
@@ -66,12 +61,12 @@ void UartScanner::startScan() {
 }
 
 void UartScanner::tryNextBaud() {
-    if (_baudIndex >= BAUD_COUNT) {
+    if (_baudIndex >= Const::BAUD_COUNT) {
         _scanCycles++;
         _baudIndex = 0;
 
         if (_bestBaudIdx >= 0) {
-            _config.baudRate = BAUD_RATES[_bestBaudIdx];
+            _config.baudRate = Const::BAUD_RATES[_bestBaudIdx];
             applyBaudRate(_config.baudRate);
             _state = STATE_CONNECTED;
             _timer = millis();
@@ -86,31 +81,31 @@ void UartScanner::tryNextBaud() {
         return;
     }
 
-    unsigned long baud = BAUD_RATES[_baudIndex];
+    unsigned long baud = Const::BAUD_RATES[_baudIndex];
     _config.baudRate = baud;
     applyBaudRate(baud);
     _scanPos = 0;
     _timer = millis();
 }
 
-// ── Baud up/down ──────────────────────────────────────────────────
+// ── Baud up/down (S9: shared implementation) ────────────────────────
 
-void UartScanner::baudUp() {
+void UartScanner::stepBaud(int dir) {
     _manualOverride = true;
-    if (_config.baudRate == 0) _config.baudRate = BAUD_RATES[0];
-    for (int i = 0; i < BAUD_COUNT - 1; i++) {
-        if (BAUD_RATES[i] == _config.baudRate || (_manualBaud > 0 && BAUD_RATES[i] == _manualBaud)) {
-            _manualBaud = BAUD_RATES[i + 1];
-            _config.baudRate = _manualBaud;
-            _config.rxPin = (_config.rxPin < 0) ? _pinA : _config.rxPin;
-            _config.txPin = (_config.txPin < 0) ? _pinB : _config.txPin;
-            applyBaudRate(_manualBaud);
-            _state = STATE_CONNECTED;
-            _timer = millis();
-            return;
+    if (_config.baudRate == 0) _config.baudRate = Const::BAUD_RATES[0];
+
+    int cur = -1;
+    for (int i = 0; i < Const::BAUD_COUNT; i++) {
+        if (Const::BAUD_RATES[i] == _config.baudRate ||
+            (_manualBaud > 0 && Const::BAUD_RATES[i] == _manualBaud)) {
+            cur = i;
+            break;
         }
     }
-    _manualBaud = BAUD_RATES[0];
+    if (cur < 0) cur = 0;
+
+    int ni = (cur + dir + Const::BAUD_COUNT) % Const::BAUD_COUNT;
+    _manualBaud = Const::BAUD_RATES[ni];
     _config.baudRate = _manualBaud;
     _config.rxPin = (_config.rxPin < 0) ? _pinA : _config.rxPin;
     _config.txPin = (_config.txPin < 0) ? _pinB : _config.txPin;
@@ -119,28 +114,12 @@ void UartScanner::baudUp() {
     _timer = millis();
 }
 
+void UartScanner::baudUp() {
+    stepBaud(+1);
+}
+
 void UartScanner::baudDown() {
-    _manualOverride = true;
-    if (_config.baudRate == 0) _config.baudRate = BAUD_RATES[0];
-    for (int i = 1; i < BAUD_COUNT; i++) {
-        if (BAUD_RATES[i] == _config.baudRate || (_manualBaud > 0 && BAUD_RATES[i] == _manualBaud)) {
-            _manualBaud = BAUD_RATES[i - 1];
-            _config.baudRate = _manualBaud;
-            _config.rxPin = (_config.rxPin < 0) ? _pinA : _config.rxPin;
-            _config.txPin = (_config.txPin < 0) ? _pinB : _config.txPin;
-            applyBaudRate(_manualBaud);
-            _state = STATE_CONNECTED;
-            _timer = millis();
-            return;
-        }
-    }
-    _manualBaud = BAUD_RATES[BAUD_COUNT - 1];
-    _config.baudRate = _manualBaud;
-    _config.rxPin = (_config.rxPin < 0) ? _pinA : _config.rxPin;
-    _config.txPin = (_config.txPin < 0) ? _pinB : _config.txPin;
-    applyBaudRate(_manualBaud);
-    _state = STATE_CONNECTED;
-    _timer = millis();
+    stepBaud(-1);
 }
 
 void UartScanner::swapPins() {
@@ -154,7 +133,7 @@ void UartScanner::swapPins() {
     delay(50);
     pinMode(_config.rxPin, INPUT);
     unsigned long baud = _config.baudRate;
-    if (baud == 0) baud = BAUD_RATES[0];
+    if (baud == 0) baud = Const::BAUD_RATES[0];
     _serial.begin(baud, SERIAL_8N1, _config.rxPin, _config.txPin);
     _config.baudRate = baud;
 
@@ -202,6 +181,52 @@ int UartScanner::findRxPin() {
     return -1;
 }
 
+// ── Incremental (non-blocking) pin detection (L1) ───────────────────
+// Samples the pins once per call (~every loop iteration) and accumulates
+// falling-edge counts between calls. Used in network modes so the main
+// loop (WiFi, display, keyboard) is never blocked for the 2 s timeout.
+// Less sensitive than the blocking variant, but sufficient for recovery;
+// the user can always force a rescan with 'R'.
+
+int UartScanner::updatePinDetectIncremental() {
+    if (!_detectActive) {
+        _detectActive = true;
+        pinMode(_pinA, INPUT_PULLUP);
+        pinMode(_pinB, INPUT_PULLUP);
+        delay(5);
+        _lastLevelA = digitalRead(_pinA);
+        _lastLevelB = digitalRead(_pinB);
+        _fallsA = 0;
+        _fallsB = 0;
+        _detectStart = millis();
+        return -1;
+    }
+
+    uint8_t curA = digitalRead(_pinA);
+    uint8_t curB = digitalRead(_pinB);
+    if (_lastLevelA == HIGH && curA == LOW) _fallsA++;
+    if (_lastLevelB == HIGH && curB == LOW) _fallsB++;
+    _lastLevelA = curA;
+    _lastLevelB = curB;
+
+    if (_fallsA >= 4 && _fallsA > _fallsB) {
+        _detectActive = false;
+        return _pinA;
+    }
+    if (_fallsB >= 4 && _fallsB > _fallsA) {
+        _detectActive = false;
+        return _pinB;
+    }
+
+    if (millis() - _detectStart >= PIN_TIMEOUT_MS) {
+        _detectActive = false;
+        if (_fallsA > _fallsB && _fallsA > 0) return _pinA;
+        if (_fallsB > _fallsA && _fallsB > 0) return _pinB;
+    }
+
+    return -1;
+}
+
 // ── Main update ───────────────────────────────────────────────────
 
 void UartScanner::update() {
@@ -215,7 +240,8 @@ void UartScanner::update() {
 
     switch (_state) {
         case STATE_PIN_DETECT: {
-            int rx = findRxPin();
+            int rx = _nonBlockingDetect ? updatePinDetectIncremental()
+                                        : findRxPin();
             if (rx >= 0) {
                 _config.rxPin = rx;
                 _config.txPin = (rx == _pinA) ? _pinB : _pinA;

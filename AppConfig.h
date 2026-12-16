@@ -1,6 +1,14 @@
 #pragma once
 #include <Arduino.h>
 
+// App-wide configuration constants (S6: no magic numbers).
+namespace AppConst {
+    constexpr uint16_t TCP_PORT_DEFAULT = 8888;
+    constexpr uint16_t GPS_TCP_PORT = 10111;
+    constexpr unsigned long WIFI_RECONNECT_INTERVAL_MS = 10000;
+    constexpr size_t BOTTOM_INFO_LEN = 42;
+}
+
 struct AppSettings {
     unsigned long baud = 0;
     int rxPin = -1;
